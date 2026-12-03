@@ -88,6 +88,20 @@ func (c *Client) FetchGlobalModels(a *auth.Auth) []string {
 	return names
 }
 
+// GlobalModelsCached 返回 global 模型名缓存的只读快照（**不触发探测**）。
+//
+// 供请求入口做「未知模型本地拒绝」的零成本校验：聊天热路径不能为了校验去
+// 阻塞探测上游。未探测过 / 探测失败 / 已过期（>1h）→ ok=false，调用方按
+// 「目录不可用」fail-open 放行。
+func (c *Client) GlobalModelsCached() (names []string, ok bool) {
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	if len(c.globalModels.names) == 0 || time.Since(c.globalModels.fetched) >= globalModelsTTL {
+		return nil, false
+	}
+	return c.globalModels.names, true
+}
+
 // FetchGlobalModelInfos 探测 global 账号的模型目录并返回全字段 ModelInfo 列表。
 // 与 FetchGlobalModels 共享同一次探测与缓存（names + infos 一体落缓存）：
 // 对象形态 200 → 全字段条目；窄表形态 / 探测失败 / 负缓存 / 非 global 路由账号

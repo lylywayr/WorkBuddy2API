@@ -2078,6 +2078,59 @@ func TestChatHiddenModelRejected(t *testing.T) {
 	}
 }
 
+// 未知模型本地拒绝（反风控）：目录已知且不含 → 400 model_not_found、上游零调用；
+// 目录不可用（冷缓存）→ fail-open 放行（TestChatHiddenModelRejected 的
+// cn:secret-model 分支即覆盖该语义：目录空时照常打上游）。
+func TestChatUnknownModelRejectedLocally(t *testing.T) {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = []upstream.ModelInfo{{ID: "deepseek-v4.1-flash"}}
+	dynamicModelsCache.fetched = time.Now()
+	dynamicModelsCache.Unlock()
+	defer func() {
+		dynamicModelsCache.Lock()
+		dynamicModelsCache.ids = nil
+		dynamicModelsCache.fetched = time.Time{}
+		dynamicModelsCache.lastFail = time.Time{}
+		dynamicModelsCache.Unlock()
+	}()
+
+	var calls int
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		return 200, sseOK, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	post := func(model string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		body := []byte(`{"model":"` + model + `","messages":[]}`)
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body)))
+		return rec
+	}
+
+	// 错名（少 seek）→ 本地 400，上游零调用。
+	rec := post("deep-v4.1-flash")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown model: code=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "model_not_found") {
+		t.Errorf("unknown model: body=%s, want model_not_found", rec.Body.String())
+	}
+	if calls != 0 {
+		t.Errorf("unknown model must not reach upstream: calls=%d", calls)
+	}
+
+	// 目录内模型 → 放行并打到上游。
+	rec = post("deepseek-v4.1-flash")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("known model: code=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if calls != 1 {
+		t.Errorf("known model: upstream calls=%d, want 1", calls)
+	}
+}
+
 // TestModelsHiddenFiltered models.hidden 黑名单：/v1/models 列表里过滤掉隐藏模型。
 // 用包级 dynamicModelsCache 预置目录，避免联网拉取。
 func TestModelsHiddenFiltered(t *testing.T) {

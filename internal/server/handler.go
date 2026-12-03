@@ -628,6 +628,63 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
+// modelCatalogKnown 判定 (realm, bare) 是否在网关本地模型目录内（只读缓存，零上游调用）。
+//
+// 反风控动因（2026-12-03）：官方客户端只会发出上游真实存在的模型名。把未知模型名
+// 转发上去，上游会回 400/11102「model [x] service info not found」——那一刻等于
+// 自证「我是转发器」（真实客户端不可能发出这种名字）。因此聊天入口用它做本地闸门：
+// 目录**已知且不含** → 本地 400（OpenAI model_not_found），不占选号、不打上游。
+//
+// 返回值语义：
+//   - checked=false：目录此刻不可用（缓存冷/过期/无可用号/拉取失败）→ 调用方必须
+//     fail-open 放行。目录拉不到就拒用户请求，是比「少拦一次」严重得多的故障。
+//   - checked=true, known=false：目录权威且确实没有该模型 → 拒。
+//
+// crossRealm=true（裸名 + 开启跨域回退）时另一域目录存在同名模型也算 known：
+// 选号阶段的跨域回退会接住它，不能在入口误杀。
+func (h *Handler) modelCatalogKnown(realm, bare string, crossRealm bool) (known, checked bool) {
+	lookup := func(r string) (bool, bool) {
+		if r == "global" {
+			if h.cfg.Upstream == nil {
+				return false, false
+			}
+			names, ok := h.cfg.Upstream.GlobalModelsCached()
+			if !ok {
+				return false, false
+			}
+			for _, id := range names {
+				if id == bare {
+					return true, true
+				}
+			}
+			return false, true
+		}
+		infos := cachedModelsSnapshot()
+		if len(infos) == 0 {
+			return false, false
+		}
+		for _, mi := range infos {
+			if mi.ID == bare {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	if k, ok := lookup(realm); ok {
+		if k {
+			return true, true
+		}
+		// 裸名跨域回退：另一域存在同名模型也算已知（入口不误杀）。
+		if crossRealm {
+			if k2, ok2 := lookup(otherRealm(realm)); ok2 && k2 {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	return false, false
+}
+
 // chatPeek 一次 unmarshal 取出的请求事实（model / stream / messages / tools）。
 //
 // 为什么合并：此前 peek、parseModelFromBody、hasImagePart、ToolNameAllowlist、
@@ -696,6 +753,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if _, hide := h.loadLive().HiddenModels[realm+":"+bareModel]; hide {
 		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable",
 			"model is hidden by gateway configuration, try another model", "")
+		st.status = http.StatusBadRequest
+		st.outcome = reqlog.OutcomeHTTPError
+		return
+	}
+
+	// 未知模型本地拒绝（反风控，2026-12-03）：官方客户端不会发出上游目录里
+	// 不存在的模型名；把它转发上去只会换来 400/11102「service info not found」，
+	// 等于自证转发器身份（实锤：客户端错名 deep-v4.1-flash 被上游 11102 识破）。
+	// 目录已知且不含 → 本地 400，不占选号、上游一次都不打；目录不可用 → fail-open。
+	if known, checked := h.modelCatalogKnown(realm, bareModel, crossRealm); checked && !known {
+		log.Printf("INFO: [server] chat: 本地拒绝未知模型 model=%q realm=%s（不在上游目录，未发上游）", bareModel, realm)
+		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_not_found",
+			"model not found: "+bareModel+"; fetch available ids from /v1/models", "")
 		st.status = http.StatusBadRequest
 		st.outcome = reqlog.OutcomeHTTPError
 		return
